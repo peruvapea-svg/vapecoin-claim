@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Ganar VAPECOIN</title>
+
+  <style>
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial;
+      background: #fafafa;
+      max-width: 760px;
+      margin: 40px auto;
+      padding: 0 16px;
+    }
+    h1 { margin-bottom: 8px; }
+    .card {
+      background: #fff;
+      border: 1px solid #e5e5e5;
+      border-radius: 16px;
+      padding: 20px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.04);
+    }
+    .row {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-top: 12px;
+    }
+    button {
+      padding: 14px 18px;
+      border-radius: 12px;
+      border: none;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .primary { background: #111; color: #fff; }
+    .secondary { background: #eee; color: #111; }
+    .muted { color: #555; font-size: 14px; margin-top: 12px; }
+    .ok { color: #0a7; }
+    .bad { color: #c00; }
+    code {
+      background: #f3f3f3;
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+  </style>
+</head>
+
+<body>
+  <h1>Ganar VAPECOIN</h1>
+  <p class="muted">
+    Reclama tu recompensa diaria (1 vez cada 24 horas) usando MetaMask.<br>
+    Red requerida: <code>Polygon Amoy (80002)</code>
+  </p>
+
+  <div class="card">
+    <div class="row">
+      <button id="btnConnect" class="secondary">Conectar MetaMask</button>
+      <button id="btnClaim" class="primary" disabled>Ganar VAPECOIN</button>
+    </div>
+
+    <p id="status" class="muted">Estado: esperando conexión…</p>
+  </div>
+
+  <!-- ethers.js -->
+  <script src="https://cdn.jsdelivr.net/npm/ethers@5.7.2/dist/ethers.umd.min.js"></script>
+
+  <script>
+    /* ==========================
+       DIRECCIONES DE CONTRATO
+       ========================== */
+    const CLAIM_CONTRACT = "0x6981659B6528622a19666467F3d694E1b019B493";
+    const TOKEN_CONTRACT = "0xbABc91909aD6B44308D4E4999D2775EDd4790C63";
+
+    const CLAIM_ABI = [
+      "function claim() external",
+      "function dailyReward() view returns (uint256)",
+      "function lastClaim(address) view returns (uint256)"
+    ];
+
+    const TOKEN_ABI = [
+      "function symbol() view returns (string)",
+      "function decimals() view returns (uint8)",
+      "function balanceOf(address) view returns (uint256)"
+    ];
+
+    const btnConnect = document.getElementById("btnConnect");
+    const btnClaim   = document.getElementById("btnClaim");
+    const statusEl   = document.getElementById("status");
+
+    let provider, signer, user;
+
+    function setStatus(text, cls="muted") {
+      statusEl.className = cls;
+      statusEl.textContent = "Estado: " + text;
+    }
+
+    async function checkMetaMask() {
+      if (!window.ethereum) {
+        setStatus("MetaMask no detectado", "bad");
+        throw new Error("No MetaMask");
+      }
+      provider = new ethers.providers.Web3Provider(window.ethereum);
+      signer = provider.getSigner();
+    }
+
+    async function checkNetwork() {
+      const net = await provider.getNetwork();
+      if (net.chainId !== 80002) {
+        setStatus("Cambia la red a Polygon Amoy (80002)", "bad");
+        throw new Error("Wrong network");
+      }
+    }
+
+    btnConnect.onclick = async () => {
+      try {
+        await checkMetaMask();
+        await provider.send("eth_requestAccounts", []);
+        user = await signer.getAddress();
+        await checkNetwork();
+
+        btnClaim.disabled = false;
+        setStatus("Conectado: " + user.slice(0,6) + "…" + user.slice(-4), "ok");
+
+        // Mostrar info
+        const claim = new ethers.Contract(CLAIM_CONTRACT, CLAIM_ABI, provider);
+        const token = new ethers.Contract(TOKEN_CONTRACT, TOKEN_ABI, provider);
+
+        const [reward, last, sym, dec, bal] = await Promise.all([
+          claim.dailyReward(),
+          claim.lastClaim(user),
+          token.symbol(),
+          token.decimals(),
+          token.balanceOf(user)
+        ]);
+
+        const rewardFmt = ethers.utils.formatUnits(reward, dec);
+        const balFmt    = ethers.utils.formatUnits(bal, dec);
+
+        setStatus(
+          `Balance: ${balFmt} ${sym} | Recompensa diaria: ${rewardFmt} ${sym}`,
+          "ok"
+        );
+
+      } catch (e) {}
+    };
+
+    btnClaim.onclick = async () => {
+      try {
+        await checkMetaMask();
+        await provider.send("eth_requestAccounts", []);
+        user = await signer.getAddress();
+        await checkNetwork();
+
+        const claim = new ethers.Contract(CLAIM_CONTRACT, CLAIM_ABI, signer);
+        setStatus("Confirma la transacción en MetaMask…");
+
+        const tx = await claim.claim();
+        setStatus("Transacción enviada. Esperando confirmación…");
+
+        await tx.wait();
+        setStatus("¡Reclamo exitoso! 🎉 VAPECOIN acreditado.", "ok");
+
+      } catch (e) {
+        const msg = (e?.data?.message || e.message || "").toLowerCase();
+
+        if (msg.includes("aun no puedes reclamar")) {
+          setStatus("Aún no puedes reclamar (espera 24h).", "bad");
+        } else if (msg.includes("rejected")) {
+          setStatus("Transacción cancelada.", "bad");
+        } else if (msg.includes("network")) {
+          setStatus("Red incorrecta. Usa Polygon Amoy.", "bad");
+        } else {
+          setStatus("Error al reclamar.", "bad");
+        }
+      }
+    };
+  </script>
+</body>
+</html>
