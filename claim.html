@@ -109,10 +109,11 @@ async function rpcRequest(url,method,params=[]) {
   } finally {clearTimeout(timer);}
 }
 function validRead(method,v) {
+  if(method==="eth_getTransactionReceipt") return v===null || (v && /^0x[0-9a-f]{64}$/i.test(v.transactionHash) && /^0x[01]$/i.test(v.status));
   return method==="eth_getBlockByNumber" ? v && /^0x[0-9a-f]+$/i.test(v.timestamp) : typeof v==="string" && /^0x[0-9a-f]+$/i.test(v);
 }
 async function chainRead(method,params=[]) {
-  if(!["eth_getCode","eth_call","eth_getBalance","eth_getBlockByNumber","eth_blockNumber"].includes(method)) throw new Error("Solo lecturas públicas");
+  if(!["eth_getCode","eth_call","eth_getBalance","eth_getBlockByNumber","eth_blockNumber","eth_estimateGas","eth_gasPrice","eth_getTransactionReceipt"].includes(method)) throw new Error("Solo lecturas públicas");
   for(const url of [preferred,...READ_RPCS.filter(x=>x!==preferred)]) {
     if((cooldown.get(url)||0)>Date.now()) continue;
     try {
@@ -141,6 +142,26 @@ async function chainRead(method,params=[]) {
 const el = id => document.getElementById(id);
 let wallet = null, provider = null, signer = null, user = null;
 let busy = false, ready = false, linked = false, walletRevision = 0;
+const pendingMem=new Map();
+const pendingKey=account=>"vapecoin:amoy:"+CLAIM_CONTRACT.toLowerCase()+":"+account.toLowerCase();
+function getPending(account) {
+  const key=pendingKey(account);
+  if(pendingMem.has(key)) return pendingMem.get(key);
+  try {const hash=localStorage.getItem(key);return /^0x[0-9a-f]{64}$/i.test(hash||"")?hash:null;} catch(_){return null;}
+}
+function setPending(account,hash) {
+  const key=pendingKey(account);
+  pendingMem.set(key,hash);
+  try {if(hash) localStorage.setItem(key,hash); else localStorage.removeItem(key);} catch(_){}
+}
+async function readReceipt(hash,account) {
+  const receipt=await chainRead("eth_getTransactionReceipt",[hash]);
+  if(receipt===null) return null;
+  if(receipt.transactionHash.toLowerCase()!==hash.toLowerCase() ||
+     receipt.from?.toLowerCase()!==account.toLowerCase() ||
+     receipt.to?.toLowerCase()!==CLAIM_CONTRACT.toLowerCase()) throw new Error("Recibo no corresponde al reclamo");
+  return receipt;
+}
 let phase = "", diagnostic = "";
 function step(label) {
   phase=label;
@@ -302,6 +323,24 @@ async function refresh() {
   const remaining=lastSeconds===0?0:Math.max(0,lastSeconds+86400-Number(block.timestamp));
   el("next").textContent=remaining>0?duration(remaining):"Disponible";
   el("faucet").hidden=!pol.isZero();
+  const pending=getPending(user);
+  if(pending) {
+    step("Comprobando reclamo pendiente");
+    const receipt=await readReceipt(pending,user);
+    if(revision!==walletRevision) throw new Error("La cuenta o la red cambiaron");
+    if(!receipt) {
+      el("next").textContent="Pendiente de confirmación";
+      status("Hay un reclamo pendiente. Revisa Actividad de MetaMask y actualiza el estado; no lo repitas.","wait");
+      controls(); return;
+    }
+    setPending(user,null);
+    // Un recibo exitoso puede llegar antes de que se actualice lastClaim en el RPC.
+    if(receipt.status==="0x1" && remaining===0) {
+      el("next").textContent="Verificando nuevo saldo";
+      status("Reclamo confirmado. Actualiza el estado para consultar el nuevo saldo.","wait");
+      controls(); return;
+    }
+  }
   if(remaining>0) {
     status("Tu próximo reclamo estará disponible en "+duration(remaining)+".","wait");
   } else if(pol.isZero()) {
@@ -345,38 +384,63 @@ async function repair() {
 }
 async function claimReward() {
   if(busy || !ready || !linked) return;
-  busy=true;ready=false;controls();
-  let submitted=false;
+  busy=true;ready=false;controls();clearDiagnostics();
+  const account=user;
+  let requested=false, hash=null;
   try {
     const revision=walletRevision;
+    step("Verificando cuenta y red de la billetera");
     await verifyCurrent();
-    provider=new ethers.providers.Web3Provider(wallet,"any");
-    signer=provider.getSigner(user);
-    const claim=new ethers.Contract(ethers.utils.getAddress(CLAIM_CONTRACT.toLowerCase()),CLAIM_ABI,signer);
-    // Leer antes de firmar: detectar comisión insuficiente o rechazo del contrato.
-    const gas=await claim.estimateGas.claim();
-    const fee=await provider.getFeeData();
-    const bal=await provider.getBalance(user);
-    const price=fee.maxFeePerGas || fee.gasPrice;
-    if(price && bal.lt(gas.mul(price))) {
+    if(getPending(account)) throw new Error("Hay un reclamo pendiente");
+    const abi=new ethers.utils.Interface(CLAIM_ABI);
+    const tx={from:account,to:CLAIM_CONTRACT.toLowerCase(),data:abi.encodeFunctionData("claim",[]),value:"0x0"};
+    step("Estimando gas del reclamo mediante RPC de lectura");
+    const estimate=ethers.BigNumber.from(await chainRead("eth_estimateGas",[tx]));
+    if(estimate.isZero() || estimate.gt(800000)) throw new Error("Estimación de gas fuera del rango previsto; solicita ayuda");
+    const gas=estimate.mul(125).add(99).div(100);
+    step("Consultando precio de gas");
+    const gasPrice=ethers.BigNumber.from(await chainRead("eth_gasPrice"));
+    step("Comprobando saldo POL de prueba");
+    const balance=ethers.BigNumber.from(await chainRead("eth_getBalance",[account,"latest"]));
+    if(balance.lt(gas.mul(gasPrice))) {
       el("faucet").hidden=false;
       status("Tu saldo POL de prueba no cubre la comisión estimada.","bad");
       return;
     }
+    step("Verificando nuevamente cuenta y red");
     await verifyCurrent();
     if(revision!==walletRevision) throw new Error("La cuenta o la red cambiaron");
-    status("Revisa en MetaMask el contrato, la red y la comisión de prueba. Confirma solo si corresponde.","wait");
-    const tx=await claim.claim();
-    submitted=true;
-    status("Reclamo enviado. Esperando confirmación. No vuelvas a reclamar mientras esté pendiente.","wait");
-    const receipt=await tx.wait();
-    if(receipt.status!==1) throw new Error("Transacción no confirmada correctamente");
-    await refresh();
-    status("Reclamo confirmado correctamente. Consulta tu saldo actualizado.","ok");
-    ready=false;
+    // Solo MetaMask autoriza y envía. No se fija el precio de gas ni se reenvía automáticamente.
+    step("Esperando confirmación de MetaMask");
+    status("Verifica que la transacción sea a Polygon Amoy, al contrato de reclamo y sin valor POL transferido. Revisa la comisión de prueba antes de confirmar.","wait");
+    requested=true;
+    const result=await wallet.request({method:"eth_sendTransaction",params:[{...tx,gas:ethers.utils.hexValue(gas)}]});
+    if(typeof result!=="string" || !/^0x[0-9a-f]{64}$/i.test(result)) throw new Error("MetaMask no devolvió un identificador de transacción válido");
+    hash=result;
+    setPending(account,hash);
+    step("Consultando confirmación del reclamo");
+    status("Reclamo enviado. No lo repitas mientras esté pendiente.","wait");
+    for(let i=0;i<10;i++) {
+      const receipt=await readReceipt(hash,account);
+      if(receipt) {
+        setPending(account,null);
+        if(receipt.status!=="0x1") throw new Error("La transacción fue registrada pero falló");
+        if(revision!==walletRevision) throw new Error("La cuenta o la red cambiaron; verifica el historial");
+        await refresh();
+        ready=false;
+        status("Reclamo confirmado. Revisa el saldo y el próximo reclamo.","ok");
+        return;
+      }
+      await sleep(6000);
+    }
+    el("next").textContent="Pendiente de confirmación";
+    status("El reclamo sigue pendiente. Consulta Actividad de MetaMask y pulsa ACTUALIZAR ESTADO. No repitas la transacción.","wait");
   } catch(e) {
     ready=false;
-    status(submitted?"La transacción fue enviada. Comprueba el historial de MetaMask antes de intentar nuevamente.":explain(e),"bad");
+    report(e);
+    if(hash || (requested && errorCode(e)!==4001)) {
+      status("No fue posible confirmar el resultado. Revisa Actividad de MetaMask antes de volver a reclamar. Paso: "+phase+".","bad");
+    }
   } finally {busy=false;controls();}
 }
 async function updateStatus() {
@@ -396,4 +460,3 @@ controls();
 </script>
 </body>
 </html>
-
