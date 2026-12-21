@@ -21,7 +21,7 @@
   <p>MetaMask solicitará permiso para conectar y, si es necesario, añadir o cambiar a Polygon Amoy. Revisa las solicitudes y acéptalas únicamente si corresponden a la red de prueba.</p>
   <div class="steps">
     <button id="btnConnect" class="btn primary">CONECTAR Y CONFIGURAR METAMASK</button>
-    <button id="btnRepair" class="btn outline" hidden>REPARAR CONEXIÓN CON POLYGON</button>
+    <button id="btnRepair" class="btn outline" hidden>REINTENTAR CONEXIÓN CON POLYGON</button>
     <div id="installHelp" class="steps" hidden>
       <a class="btn secondary" href="https://metamask.io/download/" target="_blank" rel="noopener noreferrer">DESCARGAR METAMASK</a>
       <a class="btn outline" href="https://link.metamask.io/dapp/peruvapea-svg.github.io/vapecoin-claim/claim.html">ABRIR EN METAMASK MÓVIL</a>
@@ -46,6 +46,7 @@
     <button id="btnRefresh" class="btn outline" disabled>ACTUALIZAR ESTADO</button>
     <a id="faucet" class="btn outline" href="https://faucet.polygon.technology/" target="_blank" rel="noopener noreferrer" hidden>CONSULTAR POL DE PRUEBA</a>
   </div>
+  <p class="help">Las consultas de saldo y recompensa utilizan RPC públicos alternativos (reciben tu dirección pública, nunca tus claves). MetaMask sigue siendo necesaria para firmar el reclamo.</p>
   <p class="help">La transacción requiere POL de prueba para la comisión. No compres ni transfieras dinero real para reclamar. Si la billetera muestra otra red o una operación diferente, cancélala.</p>
 </section>
 <section class="card">
@@ -53,7 +54,7 @@
   <details id="manualHelp">
     <summary style="cursor:pointer;font-weight:bold;">Cómo cambiar el RPC si MetaMask no lo actualiza</summary>
     <ol class="help"><li>En MetaMask, abre Administrar redes y edita Polygon Amoy.</li><li>En URL RPC por defecto, agrega y selecciona uno de los servidores de abajo.</li><li>Conserva ID de cadena 80002, moneda POL y explorador https://amoy.polygonscan.com/.</li><li>Guarda, vuelve aquí y pulsa conectar.</li></ol>
-    <p class="help" style="overflow-wrap:anywhere;"><strong>RPC principal:</strong> https://polygon-amoy.drpc.org<br><strong>RPC alternativo:</strong> https://polygon-amoy-bor-rpc.publicnode.com</p>
+    <p class="help" style="overflow-wrap:anywhere;"><strong>RPC principal:</strong> https://polygon-amoy.drpc.org<br><strong>RPC alternativo:</strong> https://polygon-amoy-bor-rpc.publicnode.com<br><strong>RPC adicional:</strong> https://polygon-amoy.api.onfinality.io/public</p>
     <p class="help">MetaMask puede conservar el RPC anterior aunque acepte la solicitud de añadir la red. Nunca compartas tu frase de recuperación, clave privada o contraseña.</p>
   </details>
   <p class="help">No necesitas eliminar tu cuenta ni crear otra billetera.</p>
@@ -86,7 +87,57 @@ const NETWORK = {
   blockExplorerUrls: ["https://amoy.polygonscan.com/"]
 };
 
-const RPC_ALTERNATIVE = "https://polygon-amoy-bor-rpc.publicnode.com";
+// RPC de lectura independiente de MetaMask; jamás se usa para firmar.
+const READ_RPCS=["https://polygon-amoy.drpc.org","https://polygon-amoy-bor-rpc.publicnode.com","https://polygon-amoy.api.onfinality.io/public"];
+let preferred=READ_RPCS[0], rpcId=0, lastWalletRead=0;
+const checked=new Set(), cooldown=new Map(), lastStart=new Map();
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function rpcRequest(url,method,params=[]) {
+  const wait=Math.max(0,450-(Date.now()-(lastStart.get(url)||0)));
+  if(wait) await sleep(wait);
+  lastStart.set(url,Date.now());
+  const ctl=new AbortController(), timer=setTimeout(()=>ctl.abort(),8000), id=++rpcId;
+  try {
+    const res=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({jsonrpc:"2.0",id,method,params}),signal:ctl.signal,credentials:"omit",referrerPolicy:"no-referrer"});
+    if(!res.ok) throw new Error("RPC HTTP "+res.status);
+    const v=await res.json();
+    if(v.id!==id || v.error || !Object.prototype.hasOwnProperty.call(v,"result")) {
+      const e=new Error(v.error?.message||"Respuesta RPC inválida"); e.code=v.error?.code; throw e;
+    }
+    return v.result;
+  } finally {clearTimeout(timer);}
+}
+function validRead(method,v) {
+  return method==="eth_getBlockByNumber" ? v && /^0x[0-9a-f]+$/i.test(v.timestamp) : typeof v==="string" && /^0x[0-9a-f]+$/i.test(v);
+}
+async function chainRead(method,params=[]) {
+  if(!["eth_getCode","eth_call","eth_getBalance","eth_getBlockByNumber","eth_blockNumber"].includes(method)) throw new Error("Solo lecturas públicas");
+  for(const url of [preferred,...READ_RPCS.filter(x=>x!==preferred)]) {
+    if((cooldown.get(url)||0)>Date.now()) continue;
+    try {
+      if(!checked.has(url)) {
+        if(String(await rpcRequest(url,"eth_chainId")).toLowerCase()!==CHAIN_ID) throw new Error("Red incorrecta");
+        checked.add(url);
+      }
+      const v=await rpcRequest(url,method,params);
+      if(!validRead(method,v)) throw new Error("Respuesta RPC inválida");
+      preferred=url;
+      return v;
+    } catch(e) {
+      checked.delete(url); cooldown.set(url,Date.now()+30000);
+      diagnostic+="RPC público "+(READ_RPCS.indexOf(url)+1)+" no disponible; ";
+      el("diagText").textContent=diagnostic;
+    }
+  }
+  const wait=Math.max(0,450-(Date.now()-lastWalletRead));
+  if(wait) await sleep(wait);
+  lastWalletRead=Date.now();
+  if(String(await walletRead("eth_chainId")).toLowerCase()!==CHAIN_ID) throw new Error("Red incorrecta");
+  const v=await walletRead(method,params);
+  if(!validRead(method,v)) throw new Error("RPC no devolvió datos válidos");
+  return v;
+}
 const el = id => document.getElementById(id);
 let wallet = null, provider = null, signer = null, user = null;
 let busy = false, ready = false, linked = false, walletRevision = 0;
@@ -120,26 +171,6 @@ function walletRead(method,params=[]) {
     new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("Tiempo agotado en RPC: "+method)),15000);})
   ]).finally(()=>clearTimeout(timer));
 }
-async function probeWallet() {
-  step("Comprobando RPC de MetaMask");
-  const chain=await walletRead("eth_chainId");
-  if(String(chain).toLowerCase()!==CHAIN_ID) throw new Error("Red incorrecta");
-  const block=await walletRead("eth_blockNumber");
-  if(typeof block!=="string" || !/^0x[0-9a-f]+$/i.test(block)) throw new Error("RPC no devolvió un bloque válido");
-}
-async function publicRpcWorks(url) {
-  const ctl=new AbortController();
-  const timer=setTimeout(()=>ctl.abort(),6000);
-  try {
-    const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({jsonrpc:"2.0",id:1,method:"eth_chainId",params:[]}),signal:ctl.signal});
-    if(!r.ok) return false;
-    const data=await r.json();
-    return String(data.result).toLowerCase()===CHAIN_ID;
-  } catch(_) {return false;}
-  finally {clearTimeout(timer);}
-}
-
 function status(message, kind="") {
   el("status").className = "status " + kind;
   el("status").textContent = message;
@@ -163,6 +194,7 @@ function errorCode(e) {
 function explain(e) {
   const msg = [e?.reason,e?.message,e?.data?.message,e?.error?.message,e?.error?.data?.message].filter(Boolean).join(" ").toLowerCase();
   if(errorCode(e)===4001 || msg.includes("user rejected") || msg.includes("user denied")) return "Solicitud cancelada. Puedes volver a intentarlo.";
+  if(errorCode(e)===-32005 || msg.includes("rate limit") || msg.includes("429")) return "El servidor RPC alcanzó su límite temporal de consultas. Espera al menos 30 segundos y actualiza el estado.";
   if(errorCode(e)===-32002) return "Hay una solicitud pendiente. Abre MetaMask y revisa la ventana de confirmación.";
   if(msg.includes("insufficient funds")) return "Falta POL de prueba para la comisión. Consulta el faucet de Polygon o solicita ayuda.";
   if(msg.includes("aun no puedes reclamar") || msg.includes("aún no puedes reclamar")) return "Aún no puedes reclamar. Consulta el tiempo restante.";
@@ -232,12 +264,13 @@ async function refresh() {
   controls();
   const revision=walletRevision;
   await verifyCurrent();
-  // Lecturas JSON-RPC directas: no dependen de la autodetección de red ni
-  // del formateador de bloques de ethers. Ethers se utiliza para ABI y firma.
-  await probeWallet();
+  // Cada actualización verifica la red de cada RPC de lectura que use.
+  checked.clear();
+  step("Comprobando RPC de lectura de Amoy");
+  await chainRead("eth_blockNumber");
   step("Verificando contratos de VAPECOIN");
   for(const address of [CLAIM_CONTRACT,TOKEN_CONTRACT]) {
-    const code=await walletRead("eth_getCode",[address.toLowerCase(),"latest"]);
+    const code=await chainRead("eth_getCode",[address.toLowerCase(),"latest"]);
     if(typeof code!=="string" || !/^0x[0-9a-f]+$/i.test(code) || code==="0x") throw new Error("Contrato no disponible en la red");
   }
   const claimABI=new ethers.utils.Interface(CLAIM_ABI);
@@ -245,7 +278,7 @@ async function refresh() {
   async function read(address,abi,method,args=[]) {
     step("Lectura de contrato: "+method);
     const data=abi.encodeFunctionData(method,args);
-    const result=await walletRead("eth_call",[{to:address.toLowerCase(),data},"latest"]);
+    const result=await chainRead("eth_call",[{to:address.toLowerCase(),data},"latest"]);
     if(typeof result!=="string" || result==="0x") throw new Error("El contrato no devolvió datos para "+method);
     return abi.decodeFunctionResult(method,result)[0];
   }
@@ -255,9 +288,9 @@ async function refresh() {
   const dec=await read(TOKEN_CONTRACT,tokenABI,"decimals");
   const bal=await read(TOKEN_CONTRACT,tokenABI,"balanceOf",[user]);
   step("Consultando saldo POL");
-  const pol=ethers.BigNumber.from(await walletRead("eth_getBalance",[user,"latest"]));
+  const pol=ethers.BigNumber.from(await chainRead("eth_getBalance",[user,"latest"]));
   step("Consultando último bloque");
-  const block=await walletRead("eth_getBlockByNumber",["latest",false]);
+  const block=await chainRead("eth_getBlockByNumber",["latest",false]);
   if(!block || typeof block.timestamp!=="string" || !/^0x[0-9a-f]+$/i.test(block.timestamp)) throw new Error("RPC no devolvió fecha de bloque válida");
   step("Verificando cuenta y red");
   await verifyCurrent();
@@ -300,36 +333,15 @@ async function connect() {
     user=accounts[0];
     linked=true;
     await refresh();
-  } catch(e) {resetWallet();report(e);}
+  } catch(e) {if(!linked) resetWallet();ready=false;report(e);}
   finally {busy=false;controls();}
 }
 async function repair() {
   if(busy) return;
-  busy=true;resetWallet();clearDiagnostics();controls();
-  el("btnRepair").hidden=false;
-  try {
-    const selected=getWallet();
-    if(!selected) return;
-    attachListeners(selected);
-    step("Comprobando servidores RPC alternativos");
-    const primary=NETWORK.rpcUrls[0];
-    // Comprobación pública de chainId. No envía cuenta ni claves.
-    const altOk=await publicRpcWorks(RPC_ALTERNATIVE);
-    const primaryOk=await publicRpcWorks(primary);
-    const preferred=altOk?RPC_ALTERNATIVE:primary;
-    if(!altOk && !primaryOk) throw new Error("No se pudo comprobar un RPC público desde este navegador");
-    step("Solicitando actualización de red en MetaMask");
-    await wallet.request({method:"wallet_addEthereumChain",params:[{...NETWORK,rpcUrls:[preferred]}]});
-    await ensureNetwork();
-    await probeWallet();
-    status("MetaMask responde. Pulsa CONECTAR para comprobar los contratos y tu saldo.","ok");
-  } catch(e) {
-    report(e);
-    el("manualHelp").open=true;
-  } finally {
-    busy=false;controls();
-    el("btnRepair").hidden=false;
-  }
+  // Reintenta las lecturas sin modificar el RPC de la billetera.
+  checked.clear();
+  if(linked) await updateStatus(); else await connect();
+  if(!ready && !el("diagnostics").hidden) el("manualHelp").open=true;
 }
 async function claimReward() {
   if(busy || !ready || !linked) return;
@@ -343,7 +355,8 @@ async function claimReward() {
     const claim=new ethers.Contract(ethers.utils.getAddress(CLAIM_CONTRACT.toLowerCase()),CLAIM_ABI,signer);
     // Leer antes de firmar: detectar comisión insuficiente o rechazo del contrato.
     const gas=await claim.estimateGas.claim();
-    const [fee,bal]=await Promise.all([provider.getFeeData(),provider.getBalance(user)]);
+    const fee=await provider.getFeeData();
+    const bal=await provider.getBalance(user);
     const price=fee.maxFeePerGas || fee.gasPrice;
     if(price && bal.lt(gas.mul(price))) {
       el("faucet").hidden=false;
@@ -371,7 +384,7 @@ async function updateStatus() {
   busy=true;controls();
   clearDiagnostics();
   try {await refresh();}
-  catch(e){resetWallet();report(e);}
+  catch(e){ready=false;report(e);}
   finally {busy=false;controls();}
 }
 el("btnConnect").addEventListener("click",connect);
